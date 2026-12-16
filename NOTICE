@@ -1,0 +1,13 @@
+RNNoise source and pretrained weights: Xiph.Org, BSD-3-Clause (see RNNoise).
+https://github.com/xiph/rnnoise
+
+Taconite 0.1.1 is linked under Apache-2.0.
+https://crates.io/crates/taconite/0.1.1
+
+The kernel is built from the MLIR-AIE whole-array matrix multiplication example.
+Copyright (C) 2024-2026 Advanced Micro Devices, Inc.
+Apache-2.0 WITH LLVM-exception
+https://github.com/Xilinx/mlir-aie
+
+Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+LLVM exception: https://llvm.org/LICENSE.txt

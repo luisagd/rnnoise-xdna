@@ -1,0 +1,22 @@
+[Unit]
+Description=RNNoise microphone on AMD XDNA
+After=pipewire.service wireplumber.service
+PartOf=pipewire.service
+ConditionPathExists=%h/.config/rnnoise-xdna.conf
+
+[Service]
+EnvironmentFile=%h/.config/rnnoise-xdna.conf
+WorkingDirectory=@PREFIX@/lib/rnnoise-xdna
+ExecStart=@PREFIX@/lib/rnnoise-xdna/microphone %S/rnnoise-xdna/disabled
+ExecReload=/usr/bin/kill -HUP $MAINPID
+StateDirectory=rnnoise-xdna
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

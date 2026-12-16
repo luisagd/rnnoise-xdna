@@ -1,0 +1,20 @@
+pkgname=rnnoise-xdna
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='PipeWire noise suppression for AMD XDNA 2'
+arch=(x86_64)
+url='https://github.com/luisagd/rnnoise-xdna'
+license=(LicenseRef-Private BSD-3-Clause Apache-2.0)
+depends=(pipewire libpipewire glibc gcc-libs)
+makedepends=(cargo curl pkgconf uv)
+options=(!lto !debug)
+
+build() {
+    cd "$startdir/.."
+    make
+}
+
+package() {
+    cd "$startdir/.."
+    make PREFIX=/usr UNITDIR=/usr/lib/systemd/user DESTDIR="$pkgdir" install
+}
