@@ -1,27 +1,36 @@
 #include "bridge.h"
-// For a single RNNoise stream on the thread owning the Rust projection bank.
 #include "nnet.h"
 #include <stdlib.h>
 #include <string.h>
 extern void __real_rnn_compute_linear_c(const LinearLayer *, float *,
                                         const float *);
-extern int register_projection(size_t, size_t, size_t, size_t, size_t, size_t,
-                               const float *);
-extern double project(size_t, const float *, size_t, float *, size_t);
-static const float *keys[8];
-static int used, enabled, failed, slots[8];
+extern void npu_reset(void);
+extern bool npu_add_weights(size_t rows, size_t cols, const float *weights);
+extern bool npu_project(size_t layer, const float *x, size_t nx, float *y,
+                        size_t ny);
+
+// RNNoise shares the model weights across successive denoiser states.
+static const float *keys[LAYERS];
+static int used;
+static bool enabled, failed;
 static int64_t calls;
 
-void rn_mode(int mode) {
-  enabled = mode;
-  failed = used = 0;
+void rn_mode(bool on) {
+  npu_reset();
+  enabled = on;
+  failed = false;
+  used = 0;
   calls = 0;
 }
+
 int64_t rn_calls(void) { return failed ? -1 : calls; }
 
-static int prepare(const LinearLayer *l) {
+static int layer_id(const LinearLayer *l) {
+  for (int i = 0; i < used; i++)
+    if (keys[i] == l->float_weights)
+      return i;
   int k = l->nb_inputs, n = l->nb_outputs;
-  if (!l->float_weights || used >= 8 || k <= 0 || n <= 0 || n > 1280)
+  if (!l->float_weights || used == LAYERS || k <= 0 || n <= 0 || n > 1280)
     return -1;
   float *mat = calloc((size_t)k * n, sizeof(float));
   if (!mat)
@@ -54,15 +63,15 @@ static int prepare(const LinearLayer *l) {
     for (int j = 0; j < n; j++)
       mat[(j % k) * n + j] += l->diag[j];
   }
-  int id = register_projection(1, k, n, 32, 384, 1280, mat);
+  bool ok = npu_add_weights(k, n, mat);
   free(mat);
-  if (id >= 0) {
-    slots[used] = id;
-    keys[used++] = l->float_weights;
-  }
-  return id;
+  if (!ok)
+    return -1;
+  keys[used] = l->float_weights;
+  return used++;
 }
 
+// Leave the two 1536-input output heads on the CPU.
 void __wrap_rnn_compute_linear_c(const LinearLayer *l, float *out,
                                  const float *in) {
   int k = l->nb_inputs, n = l->nb_outputs;
@@ -70,21 +79,9 @@ void __wrap_rnn_compute_linear_c(const LinearLayer *l, float *out,
     __real_rnn_compute_linear_c(l, out, in);
     return;
   }
-  if (failed) {
-    memset(out, 0, n * sizeof(float));
-    return;
-  }
-  int id = -1;
-  for (int i = 0; i < used; i++)
-    if (keys[i] == l->float_weights)
-      id = slots[i];
-  if (id < 0)
-    id = prepare(l);
-  double ms = -1;
-  if (id >= 0)
-    ms = project(id, in, k, out, n);
-  if (ms < 0) {
-    failed = 1;
+  int id = failed ? -1 : layer_id(l);
+  if (id < 0 || !npu_project(id, in, k, out, n)) {
+    failed = true;
     memset(out, 0, n * sizeof(float));
     return;
   }

@@ -1,7 +1,6 @@
 // One stable source lets applications keep their microphone mute across mode
 // changes. Both streams use the ordinary PipeWire main loop. Never wait on XDNA
 // in the RT thread.
-#include <errno.h>
 #include <math.h>
 #include <pipewire/pipewire.h>
 #include <signal.h>
@@ -20,7 +19,7 @@ static const char *option(const char *key, const char *fallback) {
   return fallback;
 }
 
-enum { HOP = 480, CAPACITY = 8192 };
+enum { CAPACITY = 8192 };
 static struct pw_main_loop *loop;
 static struct pw_stream *capture, *source;
 static DenoiseState *model;
@@ -29,17 +28,23 @@ static unsigned fill, head, count;
 static bool enabled, fault, stopping;
 static const char *disabled_file;
 
-static void clear_audio(void) {
-  fill = head = count = 0;
+static void reset_model(void) {
   if (model)
     rnnoise_destroy(model);
   model = NULL;
 }
+
+static void clear_audio(void) {
+  fill = head = count = 0;
+  reset_model();
+}
+
 static const char *mode_name(void) {
   if (fault)
     return "unavailable";
   return enabled ? "on" : "off";
 }
+
 static void report(void) {
   const char *mode = mode_name();
   fprintf(stderr, "RNNoise Full: %s\n", mode);
@@ -47,14 +52,20 @@ static void report(void) {
     pw_stream_update_properties(
         source, &SPA_DICT_ITEMS(SPA_DICT_ITEM_INIT("rnnoise.enabled", mode)));
 }
+
 static void bypass(bool failed) {
   enabled = false;
   fault = failed;
-  clear_audio();
-  rn_mode(0);
-  reset_bank();
+  if (failed) {
+    // Preserve pending output and let the caller forward this frame.
+    reset_model();
+  } else {
+    clear_audio();
+  }
+  rn_mode(false);
   report();
 }
+
 static void reload_mode(void *unused, int sig) {
   if (access(disabled_file, F_OK) == 0) {
     bypass(false);
@@ -62,10 +73,9 @@ static void reload_mode(void *unused, int sig) {
   }
   if (enabled)
     return;
-  // Exercise the actual hardware and cache all eight products before going
-  // live.
+  // Warm up all eight layers before reading microphone data.
   clear_audio();
-  rn_mode(1);
+  rn_mode(true);
   DenoiseState *probe = rnnoise_create(NULL);
   if (!probe) {
     bypass(true);
@@ -77,7 +87,7 @@ static void reload_mode(void *unused, int sig) {
   for (int i = 0; i < 4; i++)
     rnnoise_process_frame(probe, y, x);
   rnnoise_destroy(probe);
-  if (rn_calls() < 8) {
+  if (rn_calls() < LAYERS) {
     bypass(true);
     return;
   }
@@ -85,9 +95,9 @@ static void reload_mode(void *unused, int sig) {
   fault = false;
   report();
 }
+
 static void push(float v) {
-  // Bound latency during a scheduler stall. Never replay old audio on
-  // reconnect.
+  // Drop one frame on overflow to bound latency.
   if (count == CAPACITY) {
     head = (head + HOP) % CAPACITY;
     count -= HOP;
@@ -95,6 +105,21 @@ static void push(float v) {
   queue[(head + count) % CAPACITY] = v;
   count++;
 }
+
+static void process_frame(void) {
+  float output[HOP];
+  if (!model)
+    model = rnnoise_create(NULL);
+  if (model)
+    rnnoise_process_frame(model, output, input);
+  if (!model || rn_calls() < 0) {
+    bypass(true);
+    memcpy(output, input, sizeof(output));
+  }
+  for (int i = 0; i < HOP; i++)
+    push(output[i] / 32768.f);
+}
+
 static void read_input(void *unused) {
   struct pw_buffer *buf;
   while ((buf = pw_stream_dequeue_buffer(capture))) {
@@ -113,25 +138,13 @@ static void read_input(void *unused) {
         if (fill < HOP)
           continue;
         fill = 0;
-        if (!model)
-          model = rnnoise_create(NULL);
-        if (!model) {
-          bypass(true);
-          continue;
-        }
-        float frame[HOP];
-        rnnoise_process_frame(model, frame, input);
-        if (rn_calls() < 0) {
-          bypass(true);
-          continue;
-        }
-        for (int j = 0; j < HOP; j++)
-          push(frame[j] / 32768.f);
+        process_frame();
       }
     }
     pw_stream_queue_buffer(capture, buf);
   }
 }
+
 static void write_output(void *unused) {
   struct pw_buffer *buf = pw_stream_dequeue_buffer(source);
   if (!buf)
@@ -156,6 +169,7 @@ static void write_output(void *unused) {
   d->chunk->size = length * sizeof(float);
   pw_stream_queue_buffer(source, buf);
 }
+
 static void state_changed(void *data, enum pw_stream_state old,
                           enum pw_stream_state state, const char *error) {
   struct pw_stream *s = *(struct pw_stream **)data;
@@ -167,20 +181,20 @@ static void state_changed(void *data, enum pw_stream_state old,
     pw_main_loop_quit(loop);
     return;
   }
-  if (s == capture && state == PW_STREAM_STATE_PAUSED)
+  if (state == PW_STREAM_STATE_PAUSED) {
+    if (s == source)
+      pw_stream_set_active(capture, false);
     clear_audio();
-  if (s == source && state == PW_STREAM_STATE_STREAMING) {
+  } else if (s == source && state == PW_STREAM_STATE_STREAMING) {
     clear_audio();
     pw_stream_set_active(capture, true);
   }
-  if (s == source && state == PW_STREAM_STATE_PAUSED) {
-    pw_stream_set_active(capture, false);
-    clear_audio();
-  }
 }
+
 static const struct pw_stream_events input_events = {
     PW_VERSION_STREAM_EVENTS, .state_changed = state_changed,
     .process = read_input};
+
 static const struct pw_stream_events output_events = {
     PW_VERSION_STREAM_EVENTS, .state_changed = state_changed,
     .process = write_output};
@@ -189,6 +203,8 @@ static int connect_stream(bool output) {
       pw_properties_new(PW_KEY_AUDIO_CHANNELS, "1", PW_KEY_NODE_LATENCY,
                         "480/48000", PW_KEY_NODE_VIRTUAL, "true", NULL);
   enum pw_stream_flags flags = PW_STREAM_FLAG_MAP_BUFFERS;
+  if (!props)
+    return -1;
   if (output) {
     pw_properties_set(props, PW_KEY_MEDIA_CLASS, "Audio/Source");
     pw_properties_set(props, PW_KEY_NODE_NAME,
@@ -224,10 +240,12 @@ static int connect_stream(bool output) {
                            output ? PW_DIRECTION_OUTPUT : PW_DIRECTION_INPUT,
                            PW_ID_ANY, flags, params, 1);
 }
+
 static void quit(void *data, int sig) {
   stopping = true;
   pw_main_loop_quit(loop);
 }
+
 int main(int argc, char **argv) {
   const char *target = option("MIC_INPUT", NULL);
   if (argc != 2 || !target ||
@@ -245,15 +263,16 @@ int main(int argc, char **argv) {
   pw_loop_add_signal(l, SIGINT, quit, NULL);
   pw_loop_add_signal(l, SIGHUP, reload_mode, NULL);
   reload_mode(NULL, 0);
-  if (connect_stream(false) < 0 || connect_stream(true) < 0)
-    return 1;
-  pw_main_loop_run(loop);
+  if (connect_stream(false) == 0 && connect_stream(true) == 0)
+    pw_main_loop_run(loop);
   int status = stopping ? 0 : 1;
   stopping = true;
   clear_audio();
-  pw_stream_destroy(source);
-  pw_stream_destroy(capture);
-  reset_bank();
+  if (source)
+    pw_stream_destroy(source);
+  if (capture)
+    pw_stream_destroy(capture);
+  rn_mode(false);
   pw_main_loop_destroy(loop);
   pw_deinit();
   return status;

@@ -11,6 +11,7 @@ ExecStart=@PREFIX@/lib/rnnoise-xdna/microphone %S/rnnoise-xdna/disabled
 ExecReload=/usr/bin/kill -HUP $MAINPID
 StateDirectory=rnnoise-xdna
 Restart=on-failure
+RestartPreventExitStatus=2
 RestartSec=2
 NoNewPrivileges=yes
 RestrictAddressFamilies=AF_UNIX
